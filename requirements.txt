@@ -1,0 +1,4 @@
+vk_api
+openai
+requests
+beautifulsoup4
