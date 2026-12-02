@@ -1,6 +1,7 @@
 import os
 import sys
 import time
+import json
 import sqlite3
 import threading
 import requests
@@ -11,11 +12,17 @@ from vk_api.utils import get_random_id
 sys.stdout.reconfigure(line_buffering=True)
 
 VK_TOKEN = os.environ.get("VK_TOKEN", "").strip()
+VK_USER_TOKEN = os.environ.get("VK_USER_TOKEN", "").strip()
 ADMIN_VK_ID = int(os.environ.get("ADMIN_VK_ID", "0").strip() or "0")
 YANDEX_API_KEY = os.environ.get("YANDEX_API_KEY", "").strip()
 YANDEX_FOLDER_ID = "b1giokd1nnd3f7gfki8s"
 
-state = {"is_active": False, "goal": "Не задана"}
+state = {
+    "is_active": False,
+    "mode": "",          # "buy" (ищу продавцов) или "sell" (ищу покупателей)
+    "query": "",         # Ключевые слова для поиска (например: двигатель ВАЗ)
+    "step": "idle"       # idle | wait_mode | wait_query
+}
 
 vk_session = vk_api.VkApi(token=VK_TOKEN)
 vk = vk_session.get_api()
@@ -24,21 +31,57 @@ db = sqlite3.connect("seen_vk.db", check_same_thread=False)
 db.execute("CREATE TABLE IF NOT EXISTS seen (post_id TEXT PRIMARY KEY)")
 db.commit()
 
-def send_msg(user_id: int, text: str):
+def kb_main() -> str:
+    return json.dumps({
+        "one_time": False,
+        "buttons": [
+            [{"action": {"type": "text", "label": "🔍 Новый поиск"}, "color": "primary"}],
+            [
+                {"action": {"type": "text", "label": "💤 Усыпить бота"}, "color": "negative"},
+                {"action": {"type": "text", "label": "📊 Статус"}, "color": "secondary"}
+            ]
+        ]
+    }, ensure_ascii=False)
+
+def kb_mode() -> str:
+    return json.dumps({
+        "one_time": True,
+        "buttons": [
+            [{"action": {"type": "text", "label": "🛒 Ищу продавцов (хочу купить)"}, "color": "positive"}],
+            [{"action": {"type": "text", "label": "💰 Ищу покупателей (хочу продать)"}, "color": "primary"}],
+            [{"action": {"type": "text", "label": "❌ Отмена"}, "color": "secondary"}]
+        ]
+    }, ensure_ascii=False)
+
+def send_msg(user_id: int, text: str, keyboard: str | None = None):
     try:
-        vk.messages.send(user_id=user_id, message=text, random_id=get_random_id())
+        params = {
+            "user_id": user_id,
+            "message": text,
+            "random_id": get_random_id(),
+            "dont_parse_links": 0
+        }
+        if keyboard:
+            params["keyboard"] = keyboard
+        vk.messages.send(**params)
     except Exception as e:
         print(f"Ошибка отправки в ВК: {e}", flush=True)
 
-def analyze_post(text: str, goal: str, debug: bool = False) -> str | None:
-    prompt = (
-        f"Цель пользователя: {goal}.\n"
-        f"Текст объявления:\n---\n{text}\n---\n"
-        "Если объявление ТОЧНО подходит под цель (реальный покупатель или выгодная цена без спама), "
-        "напиши краткую выжимку (2-3 строки) и готовый короткий шаблон ответа. "
-        "Если не подходит или спам — ответь строго одним словом: SKIP."
+def analyze_post(text: str, mode: str, query: str) -> str | None:
+    role_desc = (
+        "Пользователь ХОЧЕТ КУПИТЬ этот товар/услугу и ищет реального ПРОДАВЦА."
+        if mode == "buy"
+        else "Пользователь ХОЧЕТ ПРОДАТЬ этот товар/услугу и ищет реального ПОКУПАТЕЛЯ (кто пишет 'куплю', 'ищу')."
     )
-    url = "https://ai.api.cloud.yandex.net/foundationModels/v1/completion"
+    prompt = (
+        f"Задача: {role_desc}\n"
+        f"Запрос пользователя: {query}\n"
+        f"Текст объявления:\n---\n{text[:1500]}\n---\n"
+        "Правила:\n"
+        "1. Если объявление НЕ совпадает по направлению (например, ищем покупателя, а автор сам продаёт или рекламирует разбор/магазин) или товар другой — ответь строго одним словом: SKIP.\n"
+        "2. Если объявление ТОЧНО подходит — напиши краткую выжимку (цена, город, суть в 2-3 строках) и короткий готовый шаблон первого сообщения автору. Не пиши ссылки, ссылку добавит программа."
+    )
+    url = "https://yandex.net"
     headers = {
         "Authorization": f"Api-Key {YANDEX_API_KEY}",
         "x-folder-id": YANDEX_FOLDER_ID,
@@ -46,67 +89,124 @@ def analyze_post(text: str, goal: str, debug: bool = False) -> str | None:
     }
     payload = {
         "modelUri": f"gpt://{YANDEX_FOLDER_ID}/aliceai-llm-flash/latest",
-        "completionOptions": {
-            "stream": False,
-            "temperature": 0.1,
-            "maxTokens": "250"
-        },
-        "messages": [
-            {"role": "user", "text": prompt}
-        ]
+        "completionOptions": {"stream": False, "temperature": 0.1, "maxTokens": "250"},
+        "messages": [{"role": "user", "text": prompt}]
     }
     try:
         r = requests.post(url, headers=headers, json=payload, timeout=15)
         if r.status_code != 200:
-            return f"Ошибка Яндекса ({r.status_code}): {r.text}" if debug else None
+            print(f"Ошибка Яндекса ({r.status_code}): {r.text}", flush=True)
+            return None
         ans = r.json()["result"]["alternatives"][0]["message"]["text"].strip()
         return None if "SKIP" in ans.upper() else ans
     except Exception as e:
-        return f"Ошибка сети: {e}" if debug else None
+        print(f"Ошибка сети Яндекса: {e}", flush=True)
+        return None
+
+def search_vk_posts(search_q: str) -> list[dict]:
+    if not VK_USER_TOKEN:
+        return []
+    try:
+        r = requests.get(
+            "https://vk.com",
+            params={
+                "q": search_q,
+                "count": 15,
+                "access_token": VK_USER_TOKEN,
+                "v": "5.199"
+            },
+            timeout=15
+        ).json()
+        if "error" in r:
+            print(f"Ошибка ВК newsfeed.search: {r['error']}", flush=True)
+            return []
+        return r.get("response", {}).get("items", [])
+    except Exception as e:
+        print(f"Ошибка запроса поиска ВК: {e}", flush=True)
+        return []
 
 def monitor_loop():
     while True:
-        if state["is_active"]:
-            pass
-        time.sleep(15)
+        if state["is_active"] and state["query"]:
+            prefix = "куплю " if state["mode"] == "sell" else ""
+            items = search_vk_posts(f"{prefix}{state['query']}".strip())
+            for item in items:
+                if not state["is_active"]:
+                    break
+                owner_id = item.get("owner_id")
+                post_id = item.get("id")
+                text = item.get("text", "").strip()
+                if not owner_id or not post_id or len(text) < 12:
+                    continue
+
+                uid = f"vk_{owner_id}_{post_id}"
+                cur = db.execute("SELECT 1 FROM seen WHERE post_id = ?", (uid,))
+                if cur.fetchone():
+                    continue
+
+                db.execute("INSERT INTO seen (post_id) VALUES (?)", (uid,))
+                db.commit()
+
+                summary = analyze_post(text, state["mode"], state["query"])
+                if summary:
+                    link = f"https://vk.com{owner_id}_{post_id}"
+                    send_msg(ADMIN_VK_ID, f"🎯 Найдено объявление:\n\n{summary}\n\n🔗 Ссылка на объявление:\n{link}")
+                time.sleep(1)
+        time.sleep(25)
 
 threading.Thread(target=monitor_loop, daemon=True).start()
 
 while True:
     try:
         longpoll = VkLongPoll(vk_session)
-        print("Радар запущен и слушает сообщения ВК!", flush=True)
+        print("Радар с кнопками и поиском запущен!", flush=True)
         for event in longpoll.listen():
             if event.type == VkEventType.MESSAGE_NEW and event.to_me:
                 if event.user_id != ADMIN_VK_ID:
                     continue
 
                 msg = event.text.strip()
-                if msg.lower().startswith("/hunt"):
-                    goal = msg[5:].strip()
-                    if not goal:
-                        send_msg(ADMIN_VK_ID, "Укажите цель после команды.\nПример: /hunt Ищу покупателей на iPhone 15")
-                    else:
-                        state["goal"] = goal
-                        state["is_active"] = True
-                        send_msg(ADMIN_VK_ID, f"🚀 Проснулся! Веду поиск по цели: {goal}")
 
-                elif msg.lower() == "/sleep":
+                if msg in ("🔍 Новый поиск", "/hunt"):
+                    state["step"] = "wait_mode"
+                    send_msg(ADMIN_VK_ID, "Выберите направление поиска:", kb_mode())
+
+                elif msg in ("💤 Усыпить бота", "/sleep"):
                     state["is_active"] = False
-                    send_msg(ADMIN_VK_ID, "💤 Ушел в спящий режим. Расходы = 0.")
+                    state["step"] = "idle"
+                    send_msg(ADMIN_VK_ID, "💤 Бот усыплён. Расход ресурсов = 0.", kb_main())
 
-                elif msg.lower() == "/test":
-                    send_msg(ADMIN_VK_ID, "⏳ Проверяю связь с нейросетью Яндекса...")
-                    res = analyze_post(
-                        "Куплю срочно iPhone 15 Pro в хорошем состоянии, бюджет до 75к, писать в лс",
-                        "Ищу покупателей на iPhone 15",
-                        debug=True
-                    )
-                    send_msg(ADMIN_VK_ID, f"✅ Ответ нейросети:\n\n{res}")
+                elif msg in ("📊 Статус", "/status"):
+                    status = "🟢 АКТИВЕН" if state["is_active"] else "💤 СПИТ"
+                    mode_txt = "Ищу продавцов (купить)" if state["mode"] == "buy" else ("Ищу покупателей (продать)" if state["mode"] == "sell" else "Не выбрано")
+                    send_msg(ADMIN_VK_ID, f"Статус: {status}\nНаправление: {mode_txt}\nЗапрос: {state['query'] or 'Не задан'}", kb_main())
+
+                elif msg == "❌ Отмена":
+                    state["step"] = "idle"
+                    send_msg(ADMIN_VK_ID, "Настройка отменена.", kb_main())
+
+                elif state["step"] == "wait_mode":
+                    if "продавцов" in msg.lower():
+                        state["mode"] = "buy"
+                        state["step"] = "wait_query"
+                        send_msg(ADMIN_VK_ID, "✏️ Напишите, что вы хотите КУПИТЬ (например: двигатель ВАЗ 2112 Оренбург):")
+                    elif "покупателей" in msg.lower():
+                        state["mode"] = "sell"
+                        state["step"] = "wait_query"
+                        send_msg(ADMIN_VK_ID, "✏️ Напишите, что вы хотите ПРОДАТЬ (например: двигатель ВАЗ 2112):")
+                    else:
+                        send_msg(ADMIN_VK_ID, "Пожалуйста, выберите вариант кнопкой ниже:", kb_mode())
+
+                elif state["step"] == "wait_query":
+                    state["query"] = msg
+                    state["step"] = "idle"
+                    state["is_active"] = True
+                    mode_txt = "продавцов" if state["mode"] == "buy" else "покупателей"
+                    send_msg(ADMIN_VK_ID, f"🚀 Проснулся! Ищу {mode_txt} по запросу: «{msg}».\nКак только найду подходящие посты — пришлю выжимку и ссылку.", kb_main())
 
                 else:
-                    status = "🟢 АКТИВЕН" if state["is_active"] else "💤 СПИТ"
-                    send_msg(ADMIN_VK_ID, f"Статус: {status}\nЦель: {state['goal']}\n\nКоманды:\n/hunt [цель] — разбудить\n/sleep — усыпить\n/test — проверить нейросеть")
+                    send_msg(ADMIN_VK_ID, "Управление радаром через кнопки внизу экрана 👇", kb_main())
+
     except Exception as e:
         print(f"Переподключение Long Poll ВК: {e}", flush=True)
         time.sleep(5)
