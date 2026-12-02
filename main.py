@@ -1,0 +1,86 @@
+import os
+import time
+import sqlite3
+import threading
+import vk_api
+from vk_api.longpoll import VkLongPoll, VkEventType
+from vk_api.utils import get_random_id
+from openai import OpenAI
+
+VK_TOKEN = os.environ.get("VK_TOKEN", "")
+ADMIN_VK_ID = int(os.environ.get("ADMIN_VK_ID", "0"))
+YANDEX_API_KEY = os.environ.get("YANDEX_API_KEY", "")
+YANDEX_FOLDER_ID = "b1giokd1nnd3f7gfki8s"
+
+AI_MODEL = f"gpt://{YANDEX_FOLDER_ID}/aliceai-llm/latest"
+state = {"is_active": False, "goal": "Не задана"}
+
+vk_session = vk_api.VkApi(token=VK_TOKEN)
+vk = vk_session.get_api()
+longpoll = VkLongPoll(vk_session)
+ai_client = OpenAI(api_key=YANDEX_API_KEY, base_url="https://yandex.net")
+
+db = sqlite3.connect("seen_vk.db", check_same_thread=False)
+db.execute("CREATE TABLE IF NOT EXISTS seen (post_id TEXT PRIMARY KEY)")
+db.commit()
+
+def send_msg(user_id: int, text: str):
+    vk.messages.send(user_id=user_id, message=text, random_id=get_random_id())
+
+def analyze_post(text: str, goal: str) -> str | None:
+    prompt = (
+        f"Цель пользователя: {goal}.\n"
+        f"Текст объявления:\n---\n{text}\n---\n"
+        "Если объявление ТОЧНО подходит под цель (реальный покупатель или выгодная цена без спама), "
+        "напиши краткую выжимку (2-3 строки) и готовый короткий шаблон ответа. "
+        "Если не подходит или спам — ответь строго одним словом: SKIP."
+    )
+    try:
+        resp = ai_client.chat.completions.create(
+            model=AI_MODEL,
+            messages=[{"role": "user", "content": prompt}],
+            temperature=0.1,
+            max_tokens=250
+        )
+        ans = resp.choices[0].message.content.strip()
+        return None if "SKIP" in ans.upper() else ans
+    except Exception as e:
+        print("Ошибка Алисы AI:", e)
+        return None
+
+def monitor_loop():
+    while True:
+        if state["is_active"]:
+            pass
+        time.sleep(15)
+
+threading.Thread(target=monitor_loop, daemon=True).start()
+
+print("Радар запущен в спящем режиме!")
+for event in longpoll.listen():
+    if event.type == VkEventType.MESSAGE_NEW and event.to_me:
+        if event.user_id != ADMIN_VK_ID:
+            continue
+
+        msg = event.text.strip()
+        if msg.lower().startswith("/hunt"):
+            goal = msg[5:].strip()
+            if not goal:
+                send_msg(ADMIN_VK_ID, "Укажите цель после команды.\nПример: /hunt Ищу покупателей на iPhone 15")
+            else:
+                state["goal"] = goal
+                state["is_active"] = True
+                send_msg(ADMIN_VK_ID, f"🚀 Проснулся! Веду поиск по цели: {goal}")
+
+        elif msg.lower() == "/sleep":
+            state["is_active"] = False
+            send_msg(ADMIN_VK_ID, "💤 Ушел в спящий режим. Расходы = 0.")
+
+        elif msg.lower() == "/test":
+            send_msg(ADMIN_VK_ID, "⏳ Проверяю связь с Алисой AI...")
+            res = analyze_post("Куплю срочно iPhone 15 Pro в хорошем состоянии, бюджет до 75к, писать в лс", "Ищу покупателей на iPhone 15")
+            send_msg(ADMIN_VK_ID, f"✅ Ответ нейросети:\n\n{res}")
+
+        else:
+            status = "🟢 АКТИВЕН" if state["is_active"] else "💤 СПИТ"
+            send_msg(ADMIN_VK_ID, f"Статус: {status}\nЦель: {state['goal']}\n\nКоманды:\n/hunt [цель] — разбудить\n/sleep — усыпить\n/test — проверить Алису AI")
