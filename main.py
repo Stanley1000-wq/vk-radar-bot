@@ -2,23 +2,21 @@ import os
 import time
 import sqlite3
 import threading
+import requests
 import vk_api
 from vk_api.longpoll import VkLongPoll, VkEventType
 from vk_api.utils import get_random_id
-from openai import OpenAI
 
 VK_TOKEN = os.environ.get("VK_TOKEN", "")
 ADMIN_VK_ID = int(os.environ.get("ADMIN_VK_ID", "0"))
 YANDEX_API_KEY = os.environ.get("YANDEX_API_KEY", "")
 YANDEX_FOLDER_ID = "b1giokd1nnd3f7gfki8s"
 
-AI_MODEL = f"gpt://{YANDEX_FOLDER_ID}/yandexgpt-lite/latest"
 state = {"is_active": False, "goal": "Не задана"}
 
 vk_session = vk_api.VkApi(token=VK_TOKEN)
 vk = vk_session.get_api()
 longpoll = VkLongPoll(vk_session)
-ai_client = OpenAI(api_key=YANDEX_API_KEY, base_url="https://yandex.net")
 
 db = sqlite3.connect("seen_vk.db", check_same_thread=False)
 db.execute("CREATE TABLE IF NOT EXISTS seen (post_id TEXT PRIMARY KEY)")
@@ -35,18 +33,31 @@ def analyze_post(text: str, goal: str, debug: bool = False) -> str | None:
         "напиши краткую выжимку (2-3 строки) и готовый короткий шаблон ответа. "
         "Если не подходит или спам — ответь строго одним словом: SKIP."
     )
+    url = "https://yandex.net"
+    headers = {
+        "Authorization": f"Api-Key {YANDEX_API_KEY}",
+        "x-folder-id": YANDEX_FOLDER_ID,
+        "Content-Type": "application/json"
+    }
+    payload = {
+        "modelUri": f"gpt://{YANDEX_FOLDER_ID}/yandexgpt-lite/latest",
+        "completionOptions": {
+            "stream": False,
+            "temperature": 0.1,
+            "maxTokens": "250"
+        },
+        "messages": [
+            {"role": "user", "text": prompt}
+        ]
+    }
     try:
-        resp = ai_client.chat.completions.create(
-            model=AI_MODEL,
-            messages=[{"role": "user", "content": prompt}],
-            temperature=0.1,
-            max_tokens=250
-        )
-        ans = resp.choices[0].message.content.strip()
+        r = requests.post(url, headers=headers, json=payload, timeout=15)
+        if r.status_code != 200:
+            return f"Ошибка Яндекса ({r.status_code}): {r.text}" if debug else None
+        ans = r.json()["result"]["alternatives"][0]["message"]["text"].strip()
         return None if "SKIP" in ans.upper() else ans
     except Exception as e:
-        print("Ошибка YandexGPT:", e)
-        return f"Ошибка подключения к Яндексу: {e}" if debug else None
+        return f"Ошибка сети: {e}" if debug else None
 
 def monitor_loop():
     while True:
@@ -88,4 +99,3 @@ for event in longpoll.listen():
         else:
             status = "🟢 АКТИВЕН" if state["is_active"] else "💤 СПИТ"
             send_msg(ADMIN_VK_ID, f"Статус: {status}\nЦель: {state['goal']}\n\nКоманды:\n/hunt [цель] — разбудить\n/sleep — усыпить\n/test — проверить нейросеть")
-
