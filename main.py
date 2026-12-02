@@ -12,7 +12,7 @@ ADMIN_VK_ID = int(os.environ.get("ADMIN_VK_ID", "0"))
 YANDEX_API_KEY = os.environ.get("YANDEX_API_KEY", "")
 YANDEX_FOLDER_ID = "b1giokd1nnd3f7gfki8s"
 
-AI_MODEL = f"gpt://{YANDEX_FOLDER_ID}/aliceai-llm/latest"
+AI_MODEL = f"gpt://{YANDEX_FOLDER_ID}/yandexgpt-lite/latest"
 state = {"is_active": False, "goal": "Не задана"}
 
 vk_session = vk_api.VkApi(token=VK_TOKEN)
@@ -27,7 +27,7 @@ db.commit()
 def send_msg(user_id: int, text: str):
     vk.messages.send(user_id=user_id, message=text, random_id=get_random_id())
 
-def analyze_post(text: str, goal: str) -> str | None:
+def analyze_post(text: str, goal: str, debug: bool = False) -> str | None:
     prompt = (
         f"Цель пользователя: {goal}.\n"
         f"Текст объявления:\n---\n{text}\n---\n"
@@ -45,8 +45,8 @@ def analyze_post(text: str, goal: str) -> str | None:
         ans = resp.choices[0].message.content.strip()
         return None if "SKIP" in ans.upper() else ans
     except Exception as e:
-        print("Ошибка Алисы AI:", e)
-        return None
+        print("Ошибка YandexGPT:", e)
+        return f"Ошибка подключения к Яндексу: {e}" if debug else None
 
 def monitor_loop():
     while True:
@@ -77,10 +77,15 @@ for event in longpoll.listen():
             send_msg(ADMIN_VK_ID, "💤 Ушел в спящий режим. Расходы = 0.")
 
         elif msg.lower() == "/test":
-            send_msg(ADMIN_VK_ID, "⏳ Проверяю связь с Алисой AI...")
-            res = analyze_post("Куплю срочно iPhone 15 Pro в хорошем состоянии, бюджет до 75к, писать в лс", "Ищу покупателей на iPhone 15")
+            send_msg(ADMIN_VK_ID, "⏳ Проверяю связь с YandexGPT...")
+            res = analyze_post(
+                "Куплю срочно iPhone 15 Pro в хорошем состоянии, бюджет до 75к, писать в лс",
+                "Ищу покупателей на iPhone 15",
+                debug=True
+            )
             send_msg(ADMIN_VK_ID, f"✅ Ответ нейросети:\n\n{res}")
 
         else:
             status = "🟢 АКТИВЕН" if state["is_active"] else "💤 СПИТ"
-            send_msg(ADMIN_VK_ID, f"Статус: {status}\nЦель: {state['goal']}\n\nКоманды:\n/hunt [цель] — разбудить\n/sleep — усыпить\n/test — проверить Алису AI")
+            send_msg(ADMIN_VK_ID, f"Статус: {status}\nЦель: {state['goal']}\n\nКоманды:\n/hunt [цель] — разбудить\n/sleep — усыпить\n/test — проверить нейросеть")
+
