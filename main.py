@@ -104,48 +104,35 @@ def analyze_post(text: str, mode: str, query: str) -> str | None:
         print(f"Ошибка сети Яндекса: {e}", flush=True)
         return None
 
+def vk_api_call(method: str, params: dict) -> dict:
+    params["access_token"] = VK_USER_TOKEN
+    params["v"] = "5.199"
+    try:
+        r = requests.get(f"https://vk.ru{method}", params=params, timeout=15)
+        return r.json()
+    except Exception as e:
+        print(f"Ошибка {method}: {e} | Ответ: {r.text[:120] if 'r' in locals() else ''}", flush=True)
+        return {}
+
 def find_relevant_groups(query: str) -> list[int]:
     if not VK_USER_TOKEN:
         return []
     words = query.split()
     short_q = " ".join(words[:2]) if len(words) > 2 else query
     group_ids = []
-    for search_term in {query, short_q}:
-        try:
-            r = requests.get(
-                "https://vk.com",
-                params={
-                    "q": search_term,
-                    "count": 8,
-                    "access_token": VK_USER_TOKEN,
-                    "v": "5.199"
-                },
-                timeout=15
-            ).json()
-            for g in r.get("response", {}).get("items", []):
-                if g.get("is_closed") == 0 and g["id"] not in group_ids:
-                    group_ids.append(g["id"])
-        except Exception as e:
-            print(f"Ошибка groups.search: {e}", flush=True)
+    for search_term in {query, short_q, f"барахолка {words[0]}"}:
+        data = vk_api_call("groups.search", {"q": search_term, "count": 8})
+        if "error" in data:
+            print(f"Ответ ВК на groups.search: {data['error']}", flush=True)
+        for g in data.get("response", {}).get("items", []):
+            if g.get("is_closed") == 0 and g["id"] not in group_ids:
+                group_ids.append(g["id"])
     print(f"Найдено открытых групп для мониторинга: {len(group_ids)}", flush=True)
     return group_ids[:10]
 
 def get_wall_posts(group_id: int) -> list[dict]:
-    try:
-        r = requests.get(
-            "https://vk.com",
-            params={
-                "owner_id": -group_id,
-                "count": 10,
-                "access_token": VK_USER_TOKEN,
-                "v": "5.199"
-            },
-            timeout=15
-        ).json()
-        return r.get("response", {}).get("items", [])
-    except Exception as e:
-        print(f"Ошибка wall.get ({group_id}): {e}", flush=True)
-        return []
+    data = vk_api_call("wall.get", {"owner_id": -group_id, "count": 10})
+    return data.get("response", {}).get("items", [])
 
 def monitor_loop():
     while True:
@@ -179,7 +166,7 @@ def monitor_loop():
 
                     summary = analyze_post(text, state["mode"], state["query"])
                     if summary:
-                        link = f"https://vk.com{owner_id}_{post_id}"
+                        link = f"https://vk.ru{owner_id}_{post_id}"
                         send_msg(ADMIN_VK_ID, f"🎯 Найдено объявление:\n\n{summary}\n\n🔗 Ссылка на объявление:\n{link}")
                     time.sleep(0.5)
                 time.sleep(1)
@@ -190,7 +177,7 @@ threading.Thread(target=monitor_loop, daemon=True).start()
 while True:
     try:
         longpoll = VkLongPoll(vk_session)
-        print("Радар с поиском по сообществам запущен!", flush=True)
+        print("Радар (api.vk.ru) запущен!", flush=True)
         for event in longpoll.listen():
             if event.type == VkEventType.MESSAGE_NEW and event.to_me:
                 if event.user_id != ADMIN_VK_ID:
